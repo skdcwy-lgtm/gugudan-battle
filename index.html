@@ -1,0 +1,895 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Play, RotateCcw, Home, Volume2, VolumeX, Pause, Award, Zap, Flame, Trophy, Sparkles } from 'lucide-react';
+
+// --- Web Audio API를 활용한 무에셋 고품질 사운드 효과 ---
+const soundEffects = {
+  ctx: null,
+  enabled: true,
+  init() {
+    if (!this.ctx) {
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume();
+    }
+  },
+  play(type) {
+    if (!this.enabled) return;
+    try {
+      this.init();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+
+      if (type === 'correct') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(523.25, now); // C5
+        osc.frequency.exponentialRampToValueAtTime(880, now + 0.15); // A5
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.15);
+        osc.start(now);
+        osc.stop(now + 0.15);
+      } else if (type === 'wrong') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(180, now);
+        osc.frequency.linearRampToValueAtTime(90, now + 0.25);
+        gain.gain.setValueAtTime(0.15, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.25);
+        osc.start(now);
+        osc.stop(now + 0.25);
+      } else if (type === 'steal') {
+        // 상대방 점수 탈취 효과음 (급강하하는 사이렌 느낌)
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(900, now);
+        osc.frequency.exponentialRampToValueAtTime(300, now + 0.35);
+        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.35);
+        osc.start(now);
+        osc.stop(now + 0.35);
+      } else if (type === 'combo') {
+        // 콤보 달성 시 청량한 이중음
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(587.33, now); // D5
+        osc.frequency.setValueAtTime(1174.66, now + 0.08); // D6
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.2);
+        osc.start(now);
+        osc.stop(now + 0.2);
+      } else if (type === 'fanfare') {
+        // 승리 축하 아르페지오 팡파르
+        const notes = [523.25, 659.25, 783.99, 1046.50]; // C - E - G - C
+        notes.forEach((freq, idx) => {
+          const o = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          o.connect(g);
+          g.connect(this.ctx.destination);
+          o.type = 'sine';
+          o.frequency.setValueAtTime(freq, now + idx * 0.08);
+          g.gain.setValueAtTime(0.08, now + idx * 0.08);
+          g.gain.exponentialRampToValueAtTime(0.01, now + idx * 0.08 + 0.4);
+          o.start(now + idx * 0.08);
+          o.stop(now + idx * 0.08 + 0.4);
+        });
+      }
+    } catch (e) {
+      console.warn("Sound play blocked or not supported:", e);
+    }
+  }
+};
+
+export default function App() {
+  // --- 게임 환경 설정 상태 ---
+  const [difficulty, setDifficulty] = useState('easy'); // easy(2-9), mid(2-15), hard(2-19)
+  const [gameMode, setGameMode] = useState('time'); // time(시간제), score(점수제)
+  const [timeSetting, setTimeSetting] = useState(120); // 시간제 제한 시간 (초)
+  const [scoreGoal, setScoreGoal] = useState(20); // 점수제 목표 점수
+  const [soundOn, setSoundOn] = useState(true);
+
+  // --- 스크린 전환 제어 ---
+  const [screen, setScreen] = useState('home'); // home, play, result
+  const [isPaused, setIsPaused] = useState(false);
+
+  // --- 플레이어 실시간 게임 상태 ---
+  const [p1, setP1] = useState(createInitialPlayerState());
+  const [p2, setP2] = useState(createInitialPlayerState());
+  const [timeLeft, setTimeLeft] = useState(120);
+
+  // --- 타이머 참조 ---
+  const timerRef = useRef(null);
+
+  // 사운드 허용 상태 동기화
+  useEffect(() => {
+    soundEffects.enabled = soundOn;
+  }, [soundOn]);
+
+  function createInitialPlayerState() {
+    return {
+      score: 0,
+      streak: 0,
+      maxStreak: 0,
+      correctCount: 0,
+      wrongCount: 0,
+      currentQuestion: { a: 2, b: 3, answer: 6 },
+      inputValue: '',
+      feedbackMessage: '',
+      feedbackType: '', // 'correct', 'wrong', 'steal'
+      isFlashing: false, // 점수 강탈당할 때 화면 깜빡임 효과
+    };
+  }
+
+  // --- 난이도별 최댓값 반환 ---
+  const getDifficultyRange = (diff) => {
+    if (diff === 'easy') return { min: 2, max: 9 };
+    if (diff === 'mid') return { min: 2, max: 15 };
+    return { min: 2, max: 19 }; // hard
+  };
+
+  // --- 무작위 곱셈 문제 생성 ---
+  const generateQuestion = (diff, currentQ) => {
+    const range = getDifficultyRange(diff);
+    let a, b, answer;
+    
+    // 이전 문제와 완벽히 동일하지 않도록 반복 탐색
+    do {
+      a = Math.floor(Math.random() * (range.max - range.min + 1)) + range.min;
+      b = Math.floor(Math.random() * (range.max - 2 + 1)) + 2; // 2단부터 곱하기 시작하도록 보장
+      answer = a * b;
+    } while (currentQ && currentQ.a === a && currentQ.b === b);
+
+    return { a, b, answer };
+  };
+
+  // --- 게임 시작 핸들러 ---
+  const handleStartGame = () => {
+    soundEffects.init();
+    const initialP1 = createInitialPlayerState();
+    const initialP2 = createInitialPlayerState();
+    
+    initialP1.currentQuestion = generateQuestion(difficulty, null);
+    initialP2.currentQuestion = generateQuestion(difficulty, null);
+
+    setP1(initialP1);
+    setP2(initialP2);
+    setTimeLeft(timeSetting);
+    setIsPaused(false);
+    setScreen('play');
+
+    if (gameMode === 'time') {
+      startTimer();
+    }
+  };
+
+  // --- 타이머 구동 ---
+  const startTimer = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = setInterval(() => {
+      setTimeLeft((prev) => {
+        if (prev <= 1) {
+          clearInterval(timerRef.current);
+          handleGameOver();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  };
+
+  const stopTimer = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+  };
+
+  // --- 일시정지 제어 ---
+  const handleTogglePause = () => {
+    if (isPaused) {
+      setIsPaused(false);
+      if (gameMode === 'time') startTimer();
+    } else {
+      setIsPaused(true);
+      if (gameMode === 'time') stopTimer();
+    }
+  };
+
+  // --- 게임 오버 처리 ---
+  const handleGameOver = () => {
+    stopTimer();
+    soundEffects.play('fanfare');
+    setScreen('result');
+  };
+
+  // --- 정답 입력 제출 기능 (플레이어별 처리) ---
+  const handleSubmitAnswer = (playerNum) => {
+    if (isPaused) return;
+
+    const isP1 = playerNum === 1;
+    const player = isP1 ? p1 : p2;
+    const opponent = isP1 ? p2 : p1;
+    const setPlayer = isP1 ? setP1 : setP2;
+    const setOpponent = isP1 ? setP2 : setP1;
+
+    const userAns = parseInt(player.inputValue, 10);
+    const correctAns = player.currentQuestion.answer;
+
+    if (isNaN(userAns)) return;
+
+    if (userAns === correctAns) {
+      // 정답인 경우
+      const nextStreak = player.streak + 1;
+      const nextMaxStreak = Math.max(player.maxStreak, nextStreak);
+      let scoreGain = 1;
+
+      // 콤보 보너스 시스템
+      // 연속 정답 3회 -> +2점, 5회 이상 -> +3점 보너스
+      if (nextStreak >= 5) {
+        scoreGain = 3;
+      } else if (nextStreak >= 3) {
+        scoreGain = 2;
+      }
+
+      let bonusMsg = `✅ 정답! (+${scoreGain}점)`;
+      if (nextStreak === 3) {
+        bonusMsg = `🔥 3연속 콤보 보너스! (+2점)`;
+        soundEffects.play('combo');
+      } else if (nextStreak >= 5) {
+        bonusMsg = `⚡ 완벽한 질주! (+3점)`;
+        soundEffects.play('combo');
+      } else {
+        soundEffects.play('correct');
+      }
+
+      // 점수제 모드 & 상대방 점수 강탈 룰 적용
+      // 3연속 정답 달성하면 상대 점수 1점 빼앗기
+      let opponentScoreDeduction = 0;
+      if (gameMode === 'score' && nextStreak >= 3 && opponent.score > 0) {
+        opponentScoreDeduction = 1;
+        bonusMsg += ` 🎯 상대 점수 -1 강탈!`;
+        soundEffects.play('steal');
+        
+        // 피격 플레이어에게 화면 깜빡임 플래시 효과 활성화
+        setOpponent(prev => ({
+          ...prev,
+          score: Math.max(0, prev.score - 1),
+          feedbackMessage: `💥 점수를 빼앗겼습니다!`,
+          feedbackType: 'steal',
+          isFlashing: true
+        }));
+
+        // 깜빡임 효과 해제 타이머
+        setTimeout(() => {
+          setOpponent(prev => ({ ...prev, isFlashing: false }));
+        }, 500);
+      }
+
+      // 점수 업데이트 및 다음 문제 생성
+      setPlayer(prev => {
+        const updatedScore = prev.score + scoreGain;
+        
+        // 점수제 게임 모드에서 목표 점수 도달 시 즉시 승리 판정
+        if (gameMode === 'score' && updatedScore >= scoreGoal) {
+          setTimeout(() => {
+            handleGameOver();
+          }, 400);
+        }
+
+        return {
+          ...prev,
+          score: updatedScore,
+          streak: nextStreak,
+          maxStreak: nextMaxStreak,
+          correctCount: prev.correctCount + 1,
+          currentQuestion: generateQuestion(difficulty, prev.currentQuestion),
+          inputValue: '',
+          feedbackMessage: bonusMsg,
+          feedbackType: 'correct'
+        };
+      });
+
+    } else {
+      // 오답인 경우
+      soundEffects.play('wrong');
+      
+      setPlayer(prev => {
+        // 점수제 모드에서는 오답 시 본인 점수 -1 페널티 적용
+        const penaltyScore = gameMode === 'score' ? Math.max(0, prev.score - 1) : prev.score;
+        return {
+          ...prev,
+          score: penaltyScore,
+          streak: 0,
+          wrongCount: prev.wrongCount + 1,
+          inputValue: '',
+          feedbackMessage: `❌ 오답! (정답: ${correctAns})${gameMode === 'score' ? ' -1점 감점' : ''}`,
+          feedbackType: 'wrong'
+        };
+      });
+    }
+
+    // 일정 시간 후 피드백 메시지 자동 소멸
+    setTimeout(() => {
+      setPlayer(prev => ({ ...prev, feedbackMessage: '', feedbackType: '' }));
+    }, 1500);
+  };
+
+  // --- 플레이어 개별 키패드 버튼 클릭 핸들러 ---
+  const handleKeypadPress = (playerNum, char) => {
+    const setPlayer = playerNum === 1 ? setP1 : setP2;
+
+    setPlayer(prev => {
+      let currentVal = prev.inputValue;
+      if (char === 'C') {
+        currentVal = '';
+      } else if (char === 'ENTER') {
+        // 별도 트리거를 위해 우선 값 복사 유지
+        return prev;
+      } else {
+        // 최대 세 자리 숫자 제한
+        if (currentVal.length < 3) {
+          currentVal += char;
+        }
+      }
+      return { ...prev, inputValue: currentVal };
+    });
+
+    if (char === 'ENTER') {
+      handleSubmitAnswer(playerNum);
+    }
+  };
+
+  // 홈으로 이동
+  const handleGoHome = () => {
+    stopTimer();
+    setScreen('home');
+  };
+
+  // 리매치 게임 재시작
+  const handleRematch = () => {
+    handleStartGame();
+  };
+
+  // 화면 분할 렌더링에 적합한 시간 문자열 포맷
+  const formatTime = (seconds) => {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+  };
+
+  return (
+    <div className="w-full h-screen bg-slate-950 text-slate-100 flex flex-col justify-between overflow-hidden select-none font-sans">
+      
+      {/* ────────────────────────────────────────────────────────
+         1. 홈 화면 (설정 스크린)
+         ──────────────────────────────────────────────────────── */}
+      {screen === 'home' && (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 md:p-12 overflow-y-auto max-w-4xl mx-auto w-full">
+          {/* 타이틀 및 데코 레이아웃 */}
+          <div className="text-center mb-10">
+            <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-indigo-950/80 border border-indigo-500/30 text-indigo-400 text-xs font-bold tracking-wider uppercase mb-3 animate-pulse">
+              <Sparkles className="w-3.5 h-3.5" /> 2인용 마주보기 태블릿 전용 배틀
+            </div>
+            <h1 className="text-4xl md:text-6xl font-black tracking-tight bg-gradient-to-r from-blue-400 via-indigo-400 to-rose-400 bg-clip-text text-transparent drop-shadow-sm">
+              구구단 쇼다운
+            </h1>
+            <p className="text-slate-400 mt-2 text-sm md:text-base">
+              태블릿을 테이블 중앙에 높고 양쪽에서 서로 마주 보며 곱셈 실력을 겨루세요!
+            </p>
+          </div>
+
+          <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-8 mb-10">
+            {/* 난이도 설정 카드 */}
+            <div className="bg-slate-900/60 border border-slate-800 rounded-3xl p-6 flex flex-col justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-slate-300 mb-4 flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full bg-blue-500"></span> 난이도 선택
+                </h3>
+                <div className="grid grid-cols-3 gap-3">
+                  {[
+                    { id: 'easy', label: '초급 🌱', range: '2 ~ 9단' },
+                    { id: 'mid', label: '중급 🔥', range: '2 ~ 15단' },
+                    { id: 'hard', label: '고급 💎', range: '2 ~ 19단' },
+                  ].map((item) => (
+                    <button
+                      key={item.id}
+                      onClick={() => setDifficulty(item.id)}
+                      className={`flex flex-col items-center justify-center p-4 rounded-2xl border-2 transition-all ${
+                        difficulty === item.id
+                          ? 'border-indigo-500 bg-indigo-950/40 text-indigo-200 font-bold scale-102 shadow-lg shadow-indigo-950/50'
+                          : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
+                      }`}
+                    >
+                      <span className="text-base font-semibold">{item.label}</span>
+                      <span className="text-xs text-slate-500 mt-1">{item.range}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="text-xs text-slate-500 mt-4 leading-relaxed">
+                * 초급은 기본 9단까지, 중급은 15단, 고급은 격렬한 19단 연산까지 출제됩니다.
+              </p>
+            </div>
+
+            {/* 규칙 및 모드 설정 카드 */}
+            <div className="bg-slate-900/60 border border-slate-800 rounded-3xl p-6 flex flex-col justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-slate-300 mb-4 flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full bg-rose-500"></span> 대결 방식 설정
+                </h3>
+                
+                {/* 시간제 vs 점수제 탭 */}
+                <div className="grid grid-cols-2 gap-3 mb-5">
+                  <button
+                    onClick={() => setGameMode('time')}
+                    className={`py-3 rounded-xl border font-bold text-sm transition-all flex items-center justify-center gap-2 ${
+                      gameMode === 'time'
+                        ? 'border-indigo-500 bg-indigo-950/40 text-indigo-300'
+                        : 'border-slate-800 bg-slate-900 text-slate-400'
+                    }`}
+                  >
+                    <Zap className="w-4 h-4" /> 시간제 배틀
+                  </button>
+                  <button
+                    onClick={() => setGameMode('score')}
+                    className={`py-3 rounded-xl border font-bold text-sm transition-all flex items-center justify-center gap-2 ${
+                      gameMode === 'score'
+                        ? 'border-indigo-500 bg-indigo-950/40 text-indigo-300'
+                        : 'border-slate-800 bg-slate-900 text-slate-400'
+                    }`}
+                  >
+                    <Trophy className="w-4 h-4" /> 점수제 배틀
+                  </button>
+                </div>
+
+                {/* 선택한 방식별 상세 조절 버튼군 */}
+                {gameMode === 'time' ? (
+                  <div>
+                    <label className="text-xs text-slate-400 font-semibold uppercase tracking-wider block mb-2">대결 제한 시간 설정</label>
+                    <div className="grid grid-cols-4 gap-2">
+                      {[60, 120, 180, 300].map((sec) => (
+                        <button
+                          key={sec}
+                          onClick={() => setTimeSetting(sec)}
+                          className={`py-2 rounded-xl text-xs font-semibold border transition-all ${
+                            timeSetting === sec
+                              ? 'border-emerald-500 bg-emerald-950/30 text-emerald-400 font-bold'
+                              : 'border-slate-800 bg-slate-900 text-slate-500'
+                          }`}
+                        >
+                          {sec / 60}분
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="text-xs text-slate-400 font-semibold uppercase tracking-wider block mb-2">목표 점수 설정</label>
+                    <div className="grid grid-cols-4 gap-2">
+                      {[10, 20, 30, 50].map((goal) => (
+                        <button
+                          key={goal}
+                          onClick={() => setScoreGoal(goal)}
+                          className={`py-2 rounded-xl text-xs font-semibold border transition-all ${
+                            scoreGoal === goal
+                              ? 'border-amber-500 bg-amber-950/30 text-amber-400 font-bold'
+                              : 'border-slate-800 bg-slate-900 text-slate-500'
+                          }`}
+                        >
+                          {goal}점
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 점수제 설명구문 동적 표시 */}
+              <div className="p-3 bg-slate-950/50 rounded-xl border border-slate-800/80 mt-4">
+                <span className="text-[11px] text-amber-500 font-bold block mb-1">💡 모드별 특별 규칙</span>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  {gameMode === 'time' 
+                    ? "시간제: 제한 시간 안에 더 많은 점수를 내는 플레이어가 승리합니다! 3연속 정답은 +2점, 5연속 이상부턴 +3점의 보너스 혜택이 주어집니다."
+                    : "점수제: 목표 점수에 먼저 도달한 쪽이 승리합니다! 오답 시 본인 점수가 1점 깎이고, 3연속 이상 정답을 맞추면 상대방의 점수를 1점 빼앗아옵니다!"}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* 하단 제어 & 시작 버튼 */}
+          <div className="flex items-center gap-4 w-full justify-center">
+            <button
+              onClick={() => setSoundOn(!soundOn)}
+              className="p-4 rounded-2xl border border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300 transition-all"
+              title="소리 설정 전환"
+            >
+              {soundOn ? <Volume2 className="w-6 h-6" /> : <VolumeX className="w-6 h-6" />}
+            </button>
+            <button
+              onClick={handleStartGame}
+              className="px-10 py-4 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-extrabold text-lg tracking-wider flex items-center gap-2 shadow-xl shadow-indigo-950/50 transition-all hover:-translate-y-0.5 active:translate-y-0"
+            >
+              <Play className="w-5 h-5 fill-current" /> 대결 시작하기
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ────────────────────────────────────────────────────────
+         2. 대결 게임 스크린 (태블릿 분할 및 P2 반전 레이아웃)
+         ──────────────────────────────────────────────────────── */}
+      {screen === 'play' && (
+        <div className="flex-1 flex flex-col md:flex-row h-full w-full relative">
+          
+          {/* [플레이어 2 패널] - 마주보고 앉는 상대를 위해 180도 회전 처리 */}
+          <div 
+            className={`flex-1 flex flex-col justify-between p-4 transition-all duration-300 relative ${
+              p2.isFlashing ? 'bg-red-950/70' : 'bg-slate-950'
+            } border-b md:border-b-0 md:border-r border-slate-800/80 transform rotate-180`}
+          >
+            {/* 플레이어 상단 상태 정보 영역 */}
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-full bg-rose-950/80 border border-rose-500 flex items-center justify-center font-black text-rose-400">
+                  P2
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-300">플레이어 2</h4>
+                  <div className="flex gap-2 text-[11px] text-slate-500">
+                    <span>최고 {p2.maxStreak}연속</span>
+                    <span>•</span>
+                    <span>오답 {p2.wrongCount}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 점수 디스플레이 */}
+              <div className="text-right">
+                <div className="text-3xl font-black text-rose-400 tabular-nums">
+                  {gameMode === 'score' ? `${p2.score} / ${scoreGoal}` : `${p2.score}점`}
+                </div>
+                <div className="h-4">
+                  {p2.streak >= 2 && (
+                    <span className="inline-flex items-center gap-1 text-xs text-amber-400 font-extrabold animate-bounce">
+                      <Flame className="w-3.5 h-3.5 fill-current" /> {p2.streak}연속!
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* 핵심 게임 카드 영역 */}
+            <div className="my-auto flex flex-col items-center">
+              {/* 문제 판넬 */}
+              <div className="bg-slate-900 border-2 border-slate-800/80 rounded-2xl p-6 text-center shadow-lg w-full max-w-sm mb-4">
+                <div className="text-xs font-bold text-rose-400 tracking-wider mb-1 uppercase">연산 대결</div>
+                <div className="text-4xl md:text-5xl font-black tracking-wider text-slate-100 tabular-nums">
+                  {p2.currentQuestion.a} × {p2.currentQuestion.b}
+                </div>
+                <div className="text-xs text-slate-500 mt-2">({p2.currentQuestion.a}단 곱셈)</div>
+              </div>
+
+              {/* 입력 대기 창 및 동적 결과 피드백 안내 */}
+              <div className="w-full max-w-sm relative flex flex-col items-center">
+                <div className="w-full bg-slate-950 border border-slate-800 rounded-xl py-3 px-4 text-center font-bold text-2xl h-14 flex items-center justify-center text-rose-300 tabular-nums">
+                  {p2.inputValue || <span className="text-slate-700 font-normal">터치 키패드로 입력...</span>}
+                </div>
+                
+                {/* 피드백 알림 오버레이 */}
+                <div className="absolute -bottom-8 h-6 flex items-center justify-center text-xs font-bold">
+                  {p2.feedbackMessage && (
+                    <span className={`px-3 py-0.5 rounded-full ${
+                      p2.feedbackType === 'correct' ? 'bg-emerald-950 text-emerald-400 border border-emerald-500/30' :
+                      p2.feedbackType === 'wrong' ? 'bg-rose-950 text-rose-400 border border-rose-500/30' :
+                      'bg-amber-950 text-amber-400 border border-amber-500/30'
+                    }`}>
+                      {p2.feedbackMessage}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* 터치형 내장 키패드 (화면 내부 배치) */}
+            <div className="w-full max-w-xs mx-auto grid grid-cols-3 gap-1.5 pt-6 pb-2">
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
+                <button
+                  key={num}
+                  onClick={() => handleKeypadPress(2, num.toString())}
+                  className="bg-slate-900/80 active:bg-slate-800 border border-slate-800 rounded-xl py-3 text-lg font-bold hover:border-slate-700 transition-all text-slate-300"
+                >
+                  {num}
+                </button>
+              ))}
+              <button
+                onClick={() => handleKeypadPress(2, 'C')}
+                className="bg-slate-950 border border-rose-950/60 active:bg-rose-950 text-rose-400 rounded-xl py-3 text-sm font-black uppercase"
+              >
+                지우기
+              </button>
+              <button
+                onClick={() => handleKeypadPress(2, '0')}
+                className="bg-slate-900/80 active:bg-slate-800 border border-slate-800 rounded-xl py-3 text-lg font-bold text-slate-300"
+              >
+                0
+              </button>
+              <button
+                onClick={() => handleKeypadPress(2, 'ENTER')}
+                className="bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white rounded-xl py-3 text-sm font-black uppercase shadow-md shadow-rose-950/50"
+              >
+                입력
+              </button>
+            </div>
+          </div>
+
+          {/* [중앙 컨트롤 타워 / 스테이터스 바] */}
+          <div className="bg-slate-900 border-y md:border-y-0 md:border-x border-slate-800/80 flex md:flex-col items-center justify-between p-3 md:py-6 gap-4 z-20 md:w-20 shrink-0">
+            <div className="text-xs font-black text-slate-500 tracking-widest hidden md:block select-none">VS</div>
+            
+            {/* 타이머 및 상태 노출 */}
+            <div className="flex flex-col items-center">
+              <span className="text-[9px] font-bold text-slate-500 tracking-wider uppercase mb-0.5">
+                {gameMode === 'time' ? '남은 시간' : '목표 도달'}
+              </span>
+              <div className={`font-mono text-xl md:text-2xl font-black tracking-tight ${
+                gameMode === 'time' && timeLeft <= 15 ? 'text-red-500 animate-pulse' : 'text-amber-400'
+              }`}>
+                {gameMode === 'time' ? formatTime(timeLeft) : `목표: ${scoreGoal}`}
+              </div>
+            </div>
+
+            {/* 통제 버튼 */}
+            <div className="flex md:flex-col gap-2">
+              <button
+                onClick={handleTogglePause}
+                className="p-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700 transition-all flex items-center justify-center"
+                title="일시정지"
+              >
+                <Pause className="w-5 h-5" />
+              </button>
+              <button
+                onClick={handleGoHome}
+                className="p-2 rounded-xl bg-slate-950 border border-slate-800 text-slate-400 hover:bg-slate-900 transition-all flex items-center justify-center"
+                title="종료하고 홈으로"
+              >
+                <Home className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+
+          {/* [플레이어 1 패널] - 정방향 뷰 */}
+          <div 
+            className={`flex-1 flex flex-col justify-between p-4 transition-all duration-300 relative ${
+              p1.isFlashing ? 'bg-red-950/70' : 'bg-slate-950'
+            } border-t md:border-t-0 md:border-l border-slate-800/80`}
+          >
+            {/* 플레이어 정보 영역 */}
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-full bg-blue-950/80 border border-blue-500 flex items-center justify-center font-black text-blue-400">
+                  P1
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-300">플레이어 1</h4>
+                  <div className="flex gap-2 text-[11px] text-slate-500">
+                    <span>최고 {p1.maxStreak}연속</span>
+                    <span>•</span>
+                    <span>오답 {p1.wrongCount}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 점수 디스플레이 */}
+              <div className="text-right">
+                <div className="text-3xl font-black text-blue-400 tabular-nums">
+                  {gameMode === 'score' ? `${p1.score} / ${scoreGoal}` : `${p1.score}점`}
+                </div>
+                <div className="h-4">
+                  {p1.streak >= 2 && (
+                    <span className="inline-flex items-center gap-1 text-xs text-amber-400 font-extrabold animate-bounce">
+                      <Flame className="w-3.5 h-3.5 fill-current" /> {p1.streak}연속!
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* 핵심 게임 카드 영역 */}
+            <div className="my-auto flex flex-col items-center">
+              {/* 문제 판넬 */}
+              <div className="bg-slate-900 border-2 border-slate-800/80 rounded-2xl p-6 text-center shadow-lg w-full max-w-sm mb-4">
+                <div className="text-xs font-bold text-blue-400 tracking-wider mb-1 uppercase">연산 대결</div>
+                <div className="text-4xl md:text-5xl font-black tracking-wider text-slate-100 tabular-nums">
+                  {p1.currentQuestion.a} × {p1.currentQuestion.b}
+                </div>
+                <div className="text-xs text-slate-500 mt-2">({p1.currentQuestion.a}단 곱셈)</div>
+              </div>
+
+              {/* 입력 창 및 피드백 메시지 */}
+              <div className="w-full max-w-sm relative flex flex-col items-center">
+                <div className="w-full bg-slate-950 border border-slate-800 rounded-xl py-3 px-4 text-center font-bold text-2xl h-14 flex items-center justify-center text-blue-300 tabular-nums">
+                  {p1.inputValue || <span className="text-slate-700 font-normal">터치 키패드로 입력...</span>}
+                </div>
+                
+                {/* 피드백 알림 오버레이 */}
+                <div className="absolute -bottom-8 h-6 flex items-center justify-center text-xs font-bold">
+                  {p1.feedbackMessage && (
+                    <span className={`px-3 py-0.5 rounded-full ${
+                      p1.feedbackType === 'correct' ? 'bg-emerald-950 text-emerald-400 border border-emerald-500/30' :
+                      p1.feedbackType === 'wrong' ? 'bg-rose-950 text-rose-400 border border-rose-500/30' :
+                      'bg-amber-950 text-amber-400 border border-amber-500/30'
+                    }`}>
+                      {p1.feedbackMessage}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* 터치형 내장 키패드 */}
+            <div className="w-full max-w-xs mx-auto grid grid-cols-3 gap-1.5 pt-6 pb-2">
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
+                <button
+                  key={num}
+                  onClick={() => handleKeypadPress(1, num.toString())}
+                  className="bg-slate-900/80 active:bg-slate-800 border border-slate-800 rounded-xl py-3 text-lg font-bold hover:border-slate-700 transition-all text-slate-300"
+                >
+                  {num}
+                </button>
+              ))}
+              <button
+                onClick={() => handleKeypadPress(1, 'C')}
+                className="bg-slate-950 border border-rose-950/60 active:bg-rose-950 text-rose-400 rounded-xl py-3 text-sm font-black uppercase"
+              >
+                지우기
+              </button>
+              <button
+                onClick={() => handleKeypadPress(1, '0')}
+                className="bg-slate-900/80 active:bg-slate-800 border border-slate-800 rounded-xl py-3 text-lg font-bold text-slate-300"
+              >
+                0
+              </button>
+              <button
+                onClick={() => handleKeypadPress(1, 'ENTER')}
+                className="bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white rounded-xl py-3 text-sm font-black uppercase shadow-md shadow-blue-950/50"
+              >
+                입력
+              </button>
+            </div>
+          </div>
+
+          {/* 일시정지 반투명 오버레이 레이어 */}
+          {isPaused && (
+            <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-md flex flex-col items-center justify-center gap-6 z-50">
+              <div className="text-center">
+                <h2 className="text-3xl font-black tracking-tight text-amber-400">일시 정지</h2>
+                <p className="text-sm text-slate-400 mt-1">대결이 일시 중단되었습니다.</p>
+              </div>
+              <div className="flex gap-4">
+                <button
+                  onClick={handleTogglePause}
+                  className="px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 font-bold text-sm tracking-wide transition-all text-white"
+                >
+                  대결 재개하기
+                </button>
+                <button
+                  onClick={handleGoHome}
+                  className="px-6 py-3 rounded-xl bg-slate-900 border border-slate-800 hover:bg-slate-800 font-bold text-sm text-slate-300 transition-all"
+                >
+                  대결 종료
+                </button>
+              </div>
+            </div>
+          )}
+
+        </div>
+      )}
+
+      {/* ────────────────────────────────────────────────────────
+         3. 결과 대시보드 스크린
+         ──────────────────────────────────────────────────────── */}
+      {screen === 'result' && (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 max-w-4xl mx-auto w-full overflow-y-auto">
+          {/* 왕관 트로피 로고 */}
+          <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 mb-4 animate-bounce">
+            <Award className="w-10 h-10" />
+          </div>
+
+          <h2 className="text-3xl md:text-5xl font-black text-center text-slate-100">
+            대결 종료!
+          </h2>
+          <p className="text-slate-400 mt-1 text-sm md:text-base text-center">
+            격렬한 두뇌 대전의 통계 분석 결과입니다.
+          </p>
+
+          {/* 승부 결과 카드 레이아웃 */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 w-full my-8">
+            
+            {/* 플레이어 1 최종 통계 */}
+            <div className={`border rounded-3xl p-6 relative overflow-hidden transition-all ${
+              p1.score > p2.score 
+                ? 'border-amber-500 bg-amber-950/20 shadow-lg shadow-amber-950/20' 
+                : p1.score === p2.score ? 'border-slate-800 bg-slate-900/50' : 'border-slate-800/50 bg-slate-950/30 opacity-60'
+            }`}>
+              {p1.score > p2.score && (
+                <div className="absolute top-4 right-4 bg-amber-500 text-slate-950 text-xs font-black px-2.5 py-1 rounded-full flex items-center gap-1">
+                  👑 승리자
+                </div>
+              )}
+              <h3 className="text-lg font-bold text-blue-400">플레이어 1</h3>
+              <div className="text-5xl font-black text-slate-100 mt-2 mb-4 tabular-nums">{p1.score}점</div>
+              
+              <div className="space-y-2 text-sm text-slate-400 border-t border-slate-800/80 pt-4">
+                <div className="flex justify-between">
+                  <span>정답 횟수</span>
+                  <span className="font-semibold text-slate-200">{p1.correctCount}회</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>오답 횟수</span>
+                  <span className="font-semibold text-slate-200">{p1.wrongCount}회</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>최대 콤보 스트릭</span>
+                  <span className="font-semibold text-amber-400 flex items-center gap-1 font-mono">
+                    <Flame className="w-4 h-4 fill-current" /> {p1.maxStreak}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* 플레이어 2 최종 통계 */}
+            <div className={`border rounded-3xl p-6 relative overflow-hidden transition-all ${
+              p2.score > p1.score 
+                ? 'border-amber-500 bg-amber-950/20 shadow-lg shadow-amber-950/20' 
+                : p2.score === p1.score ? 'border-slate-800 bg-slate-900/50' : 'border-slate-800/50 bg-slate-950/30 opacity-60'
+            }`}>
+              {p2.score > p1.score && (
+                <div className="absolute top-4 right-4 bg-amber-500 text-slate-950 text-xs font-black px-2.5 py-1 rounded-full flex items-center gap-1">
+                  👑 승리자
+                </div>
+              )}
+              <h3 className="text-lg font-bold text-rose-400">플레이어 2</h3>
+              <div className="text-5xl font-black text-slate-100 mt-2 mb-4 tabular-nums">{p2.score}점</div>
+              
+              <div className="space-y-2 text-sm text-slate-400 border-t border-slate-800/80 pt-4">
+                <div className="flex justify-between">
+                  <span>정답 횟수</span>
+                  <span className="font-semibold text-slate-200">{p2.correctCount}회</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>오답 횟수</span>
+                  <span className="font-semibold text-slate-200">{p2.wrongCount}회</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>최대 콤보 스트릭</span>
+                  <span className="font-semibold text-amber-400 flex items-center gap-1 font-mono">
+                    <Flame className="w-4 h-4 fill-current" /> {p2.maxStreak}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+          </div>
+
+          {/* 최종 결과 매칭 안내 멘트 */}
+          <div className="text-center font-bold text-lg text-amber-300 animate-pulse mb-8">
+            {p1.score === p2.score ? "🤝 우열을 가릴 수 없습니다! 완벽한 동점!" : p1.score > p2.score ? "🎉 플레이어 1이 구구단 마스터 자리에 등극했습니다!" : "🎉 플레이어 2가 구구단 마스터 자리에 등극했습니다!"}
+          </div>
+
+          {/* 복귀 및 다시하기 버튼 제어 */}
+          <div className="flex gap-4">
+            <button
+              onClick={handleRematch}
+              className="px-8 py-3.5 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-base flex items-center gap-2 shadow-lg transition-all"
+            >
+              <RotateCcw className="w-5 h-5" /> 리매치 대결
+            </button>
+            <button
+              onClick={handleGoHome}
+              className="px-8 py-3.5 rounded-2xl bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800 font-bold text-base flex items-center gap-2 transition-all"
+            >
+              <Home className="w-5 h-5" /> 메인 화면으로
+            </button>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
